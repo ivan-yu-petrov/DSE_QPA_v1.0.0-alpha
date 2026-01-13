@@ -1,0 +1,3 @@
+For each size, 5 particles were generated with different defect distributions but identical defect densities. 
+...\all_patterns - all calculated diffraction patterns
+...\averaged_patterns - averaged diffraction patterns for each size.
