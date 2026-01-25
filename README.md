@@ -1,7 +1,7 @@
 # DSE-Based Full-profile Quantitative Phase Analysis
 
 This repository contains the source code accompanying the scientific article
-**“Full-profile quantitative analysis of alumina polymorphs and pseudoboehmite using the Debye scattering equation”**.
+**“Full-profile quantitative XRD analysis of alumina polymorphs and pseudoboehmite using the Debye scattering equation”**.
 
 The project implements tools for atomistic modeling, simulation of diffraction patterns using the Debye scattering equation (DSE), and quantitative X-ray phase analysis.
 
@@ -11,7 +11,7 @@ The project implements tools for atomistic modeling, simulation of diffraction p
 
 ![Result of quantitative phase analysis for a test sample](image.svg)
 
-*Example of the quantitative phase analysis result for a test sample obtained using the Debye-based full-profile approach.*
+*Example of the quantitative phase analysis result for a test sample obtained using the DSE-based full-profile approach.*
 
 ---
 
@@ -74,4 +74,5 @@ Novosibirsk State University
 
 *   **[Google Scholar](https://scholar.google.com/citations?user=-cOHl1EAAAAJ&hl=en)** 
 *   **[ORCID](https://orcid.org/0000-0002-7968-1130)**
+
 
