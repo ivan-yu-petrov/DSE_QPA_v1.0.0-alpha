@@ -268,6 +268,23 @@ def lp(deg):
     return ((1 + np.cos(np.radians(deg)) ** 2) /
             (np.sin(np.radians(deg / 2)) ** 2 * np.cos(np.radians(deg / 2))))
 
+def p(deg):
+    """
+    Calculate  polarization factor.
+
+    Parameters:
+    -----------
+    deg : float or array
+        Diffraction angle in degrees
+
+    Returns:
+    --------
+    float or array
+         polarization factor
+    """
+    return (1 + np.cos(np.radians(deg)) ** 2) / 2
+
+
 
 def a_refl(deg: np.ndarray, eff_mass_abs_coef: float, thickness: float) -> np.ndarray:
     """
@@ -724,14 +741,17 @@ class PowderPattern:
         if self.__geometry_type == "reflection":
             # Reflection geometry correction
             return (self.__intensity /
-                    lp(self.__angles) /
-                    a_refl(self.__angles, self.xmac, self.__sample_thickness))
+                    p(self.__angles)
+                    #/ a_refl(self.__angles, self.xmac, self.__sample_thickness)
+                    )
 
         elif self.__geometry_type == "transparent":
             # Transmission geometry correction
-            return (self.__intensity /
-                    lp(self.__angles) /
-                    a_tran(self.__angles, self.xmac, self.__sample_thickness))
+            return (
+                    self.__intensity /
+                    p(self.__angles) #/
+                    #a_tran(self.__angles, self.xmac, self.__sample_thickness)
+                    )
 
     @property
     def s(self):

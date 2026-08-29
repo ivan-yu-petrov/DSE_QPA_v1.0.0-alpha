@@ -2,13 +2,16 @@ import numpy as np
 from scipy.interpolate import CubicSpline
 from scipy.optimize import curve_fit
 import matplotlib.pyplot as plt
+from matplotlib.gridspec import GridSpec
 import pandas as pd
+from numpy.polynomial.chebyshev import chebval
 
-from src.core.diffraction_pattern_tools import  cut_data, lp, pol5, displacement, rp, rwp, xmac_mix, ang2s
+from src.core.diffraction_pattern_tools import  cut_data, lp, p, pol5, displacement, rp, rwp, xmac_mix, ang2s
 from src.core.particle_distribution import lognormal_distribution, average
 from pathlib import Path
-
+from scipy.interpolate import interp1d
 import math
+
 
 # -----------------------------------------------------------------------------
 # Uploading the required data
@@ -370,768 +373,480 @@ def theta_shift(deg, alpha):
 # Classes required for fitting and mass fraction calculation
 # -----------------------------------------------------------------------------
 
-class ExpProfileOptimizer:
-    """
-    Optimization of an experimental diffraction pattern of a mixture
-    as a linear combination of experimental reference diffraction profiles.
-    """
 
-    def __init__(
-        self,
-        mix_pattern,
-        exp_ref_prof_1,
-        exp_ref_prof_2,
-        shift=None,
-        goniometer_radius=225,
-    ):
+class ProfileOptimizer:
+
+    def __init__(self,
+                 mix_pattern,
+                 phases,
+                 bkg_degree=5,
+                 goniometer_radius=225,
+                 initial_zero_shift=0.0):
+        """
+        Parameters
+        ----------
+        mix_pattern : PowderPattern
+            Experimental diffraction pattern of the mixture.
+        phases : list of dict
+            A list of dictionaries describing each phase.
+            See the comments for an example of the dictionary structure.
+        bkg_degree : int
+            Degree of the Chebyshev polynomial used for the background.
+        goniometer_radius : float
+            Goniometer radius (used for sample displacement correction).
+        initial_zero_shift : float
+            Initial value of the zero shift.
+        """
         self.mix_pattern = mix_pattern
-        self.exp_ref_prof_1 = exp_ref_prof_1
-        self.exp_ref_prof_2 = exp_ref_prof_2
-        self.shift = shift
+        self.phases = phases
+        self.bkg_degree = bkg_degree
         self.goniometer_radius = goniometer_radius
+        self.initial_zero_shift = initial_zero_shift
 
+        # Preparation of experimental data for the mixture
+        self.x, self.y = cut_data(
+            self.mix_pattern.x,
+            self.mix_pattern.y,
+            self.mix_pattern.down_limit,
+            self.mix_pattern.up_limit,
+        )
+
+        # Normalize the X-axis for Chebyshev polynomials (from -1 to 1)
+        self.x_min, self.x_max = np.min(self.x), np.max(self.x)
+
+        # Precompute splines for experimental reference patterns
+        for phase in self.phases:
+            # Iterate over all phases and select the experimental ones
+            if phase['type'] == 'experimental':
+                prof = phase['profile']
+                # Add the spline to the phase dictionar
+                phase['spline'] = interp1d(
+                    prof.ang2ang(self.mix_pattern.wavelength),
+                    prof.corrected_intensity,
+                    kind='cubic',
+                    bounds_error=False,
+                    fill_value=0.0
+                )
+
+        # Gemeral dict of results
         self.fit_results = {
-            "x": [],
-            "y": [],
-            "y_calc": [],
-            "y_bkg": [],
-            "chem_formula": [{}, {}],
-            "s": [],
-            "reference_profiles": [[], []],
-            "density": [None, None],
-            "mu": [None, None],
-            "scale_factor": [None, None],
-            "scale_factor_error": [None, None],
-            "rp_value": None,
-            "rwp_value": None,
-            "rp_value_bg": None,
-            "rwp_value_bg": None,
-        }
+                            "x": self.x,
+                            "y": self.y,
+                            "y_calc": [],
+                            "y_bkg": [],
+                            "s": ang2s(self.x, self.mix_pattern.wavelength),
+                            "reference_profiles": [],
+                            "corrected_reference_profiles": [],
+                            "scale_factor": [],
+                            "scale_factor_error": [],
+                            "chem_formula": [ph["chem_formula"] for ph in self.phases],
+                            "density": [ph["density"] for ph in self.phases],
+                            "rp_value": None,
+                            "rwp_value": None,
+                            "rp_value_bg": None,
+                            "rwp_value_bg": None,
+                            }
+
+    def _normalize_x(self, x):
+            """Normalize angles for numerical stability of Chebyshev polynomials."""
+            return (2 * x - (self.x_max + self.x_min)) / (self.x_max - self.x_min)
+
+    # method for creating of initial guess and biubds
+    def _build_params(self):
+        """Assemble initial parameters and their bounds into flat arrays for curve_fit."""
+        p0 = [self.initial_zero_shift] # fist parameter
+        lower_bounds = [-1.0]  # Граница для zero_shift
+        upper_bounds = [1.0]
+
+        self.param_indices = []
+        idx = 1
+
+        # Calculating of spectrum height for initial guess if scale factor
+        mix_amplitude = np.max(self.y) - np.min(self.y)
+
+        for phase in self.phases:
+            # if experimental: scale factor, alpha
+            # if DSE: scale factor, alpha, mu, sigma
+            n_params = 2 if phase['type'] == 'experimental' else 4
+            self.param_indices.append((idx, idx + n_params))
+
+            # Copy the initial parameters provided by the user
+            phase_p0 = list(phase['p0'])
+
+            # Automatic scale factor estimation
+            if phase['type'] == 'experimental':
+                alpha_init = phase_p0[1]
+                dummy_x = theta_shift(self.x, alpha_init)
+                phase_max_intensity = np.max(phase['spline'](dummy_x))
+
+            elif phase['type'] == 'calculated':
+                mu_init, sigma_init, alpha_init = phase_p0[1], phase_p0[2], phase_p0[3]
+                dummy_x = theta_shift(self.x, alpha_init)
+                phase_max_intensity = np.max(phase['lin_comb'](dummy_x, mu_init, sigma_init))
+
+            # initial guess for scale factor
+            if phase_max_intensity > 0:
+                estimated_scale = mix_amplitude / phase_max_intensity
+                # Multiply by 0.5, assuming that the phase is not the only component
+                phase_p0[0] = estimated_scale * 0.5
+
+
+            p0.extend(phase_p0)
+            lower_bounds.extend(phase['bounds'][0])
+            upper_bounds.extend(phase['bounds'][1])
+
+            idx += n_params
+
+        # Background parameters (Chebyshev)
+        self.bkg_idx = (idx, idx + self.bkg_degree + 1)
+        p0.extend([0.0] * (self.bkg_degree + 1))
+
+        lower_bounds.extend([-np.inf] * (self.bkg_degree + 1))
+        upper_bounds.extend([np.inf] * (self.bkg_degree + 1))
+
+        return p0, (lower_bounds, upper_bounds)
+
+    def model_curve(self, x, *params):
+            """Universal spectrum modeling function."""
+            zero_shift = params[0]
+            y_calc = np.zeros_like(x)
+            p_contribution = p(x)
+
+            for i, phase in enumerate(self.phases):
+                start, end = self.param_indices[i]
+                phase_params = params[start:end]
+
+                if phase['type'] == 'experimental':
+                    scale, alpha = phase_params
+                    shifted_x = theta_shift(x, alpha)
+                    displaced_x = displacement(shifted_x, zero_shift, self.goniometer_radius)
+                    y_calc += p_contribution * scale * phase['spline'](displaced_x)
+
+                elif phase['type'] == 'calculated':
+                    scale, mu, sigma, alpha = phase_params
+                    shifted_x = theta_shift(x, alpha)
+                    displaced_x = displacement(shifted_x, zero_shift, self.goniometer_radius)
+                    y_calc += scale * phase['lin_comb'](displaced_x, mu, sigma)
+
+            # Add the background using Chebyshev polynomials
+            bkg_params = params[self.bkg_idx[0]:self.bkg_idx[1]]
+            y_calc += chebval(self._normalize_x(x), bkg_params)
+
+            return y_calc
 
     def fit(self):
-        """
-        Fit the experimental mixture pattern using two reference profiles.
-        """
+            p0, bounds = self._build_params()
 
-        # Cut experimental data to the selected angular range
-        x, y = cut_data(
-            self.mix_pattern.x,
-            self.mix_pattern.y,
-            self.mix_pattern.down_limit,
-            self.mix_pattern.up_limit,
-        )
+            # Main fit
+            popt, pcov = curve_fit(
+                                    self.model_curve,
+                                    self.x,
+                                    self.y,
+                                    p0=p0,
+                                    bounds=bounds
+                                    )
 
-        # Interpolation of reference profiles
-        spl_1 = CubicSpline(
-            self.exp_ref_prof_1.ang2ang(self.mix_pattern.wavelength),
-            self.exp_ref_prof_1.corrected_intensity,
-        )
-        spl_2 = CubicSpline(
-            self.exp_ref_prof_2.ang2ang(self.mix_pattern.wavelength),
-            self.exp_ref_prof_2.corrected_intensity,
-        )
 
-        # Model function to be refined
-        def model_curve(
-            x: np.ndarray,
-            scale_factor_1: float,
-            scale_factor_2: float,
-            a0: float,
-            a1: float,
-            a2: float,
-            a3: float,
-            a4: float,
-            a5: float,
-            zero_shift: float,
-        ) -> np.ndarray:
+            # Reduced fit (scale factors and background only) for error estimation
+            scale_indices = [idx[0] for idx in self.param_indices]
 
-            background_params = [a0, a1, a2, a3, a4, a5]
-            displaced_x = displacement(
-                x, zero_shift, self.goniometer_radius
-            )
+            def model_curve_reduced(x, *reduced_params):
+                full_params = np.copy(popt)
+                for i, s_idx in enumerate(scale_indices):
+                    full_params[s_idx] = reduced_params[i]
+                full_params[self.bkg_idx[0]:self.bkg_idx[1]] = reduced_params[len(scale_indices):]
+                return self.model_curve(x, *full_params)
 
-            return (
-                lp(x)
-                * (
-                    spl_1(displaced_x) * scale_factor_1
-                    + spl_2(displaced_x) * scale_factor_2
-                )
-                + pol5(x, *background_params)
-            )
+            p0_red = [popt[i] for i in scale_indices] + list(popt[self.bkg_idx[0]:self.bkg_idx[1]])
+            popt_red, pcov_red = curve_fit(model_curve_reduced, self.x, self.y, p0=p0_red)
 
-        # Curve fitting
-        upper_bounds = [
-            np.inf,
-            np.inf,
-            np.inf,
-            np.inf,
-            np.inf,
-            np.inf,
-            np.inf,
-            np.inf,
-            1,
-        ]
+            variances = np.diagonal(pcov_red)
+            scale_errors = [np.sqrt(variances[i]) * 3 for i in range(len(scale_indices))]
 
-        lower_bounds = [
-            0,
-            0,
-            -np.inf,
-            -np.inf,
-            -np.inf,
-            -np.inf,
-            -np.inf,
-            -np.inf,
-            -1,
-        ]
 
-        popt, pcov = curve_fit(
-            model_curve,
-            x,
-            y,
-            bounds=(lower_bounds, upper_bounds),
-        )
+            # Save results
+            y_calc = self.model_curve(self.x, *popt)
+            bkg_params = popt[self.bkg_idx[0]:self.bkg_idx[1]]
+            y_bkg = chebval(self._normalize_x(self.x), bkg_params)
 
-        # Parameter uncertainties
-        variances = np.diagonal(pcov)
-        sigma_list = [np.sqrt(v) * 3 for v in variances]  # 99% confident interval
+            self.fit_results["y_calc"] = y_calc
+            self.fit_results["y_bkg"] = y_bkg
 
-        # Calculated intensities
-        y_calc = model_curve(x, *popt)
-        y_bkg = pol5(x, *popt[2:8])
+            # R-factor metrics
+            self.fit_results["rp_value"] = rp(y_calc, self.y) * 100.0
+            self.fit_results["rwp_value"] = rwp(y_calc, self.y) * 100.0
+            self.fit_results["rp_value_bg"] = rp(y_calc - y_bkg, self.y - y_bkg) * 100.0
+            self.fit_results["rwp_value_bg"] = rwp(y_calc - y_bkg, self.y - y_bkg) * 100.0
 
-        # Reliability factors
-        rp_value = rp(y_calc, y) * 100.0
-        rwp_value = rwp(y_calc, y) * 100.0
+            p_contribution = p(self.x)
+            zero_shift = popt[0]
 
-        rp_value_bg = rp(y_calc - y_bkg, y - y_bkg) * 100.0
-        rwp_value_bg = rwp(y_calc - y_bkg, y - y_bkg) * 100.0
+            # Extract individual phase profiles
+            for i, phase in enumerate(self.phases):
+                start, end = self.param_indices[i]
+                phase_params = popt[start:end]
 
-        # Store results for visualization
-        self.fit_results["x"] = x
-        self.fit_results["y"] = y
-        self.fit_results["y_calc"] = y_calc
-        self.fit_results["y_bkg"] = y_bkg
-        self.fit_results["reference_profiles"] = [
-            lp(x) * spl_1(x) * popt[0],
-            lp(x) * spl_2(x) * popt[1],
-        ]
-        self.fit_results["corrected_reference_profiles"] = [
-            spl_1(x) * popt[0],
-            spl_2(x) * popt[1],
-        ]
+                if phase['type'] == 'experimental':
+                    scale, alpha = phase_params
+                    shifted_x = theta_shift(self.x, alpha)
+                    displaced_x = displacement(shifted_x, zero_shift, self.goniometer_radius)
+                    ref_profile = p_contribution * scale * phase['spline'](displaced_x)
 
-        self.fit_results["rp_value"] = rp_value
-        self.fit_results["rwp_value"] = rwp_value
-        self.fit_results["rp_value_bg"] = rp_value_bg
-        self.fit_results["rwp_value_bg"] = rwp_value_bg
+                elif phase['type'] == 'calculated':
+                    scale, mu, sigma, alpha = phase_params
+                    shifted_x = theta_shift(self.x, alpha)
+                    displaced_x = displacement(shifted_x, zero_shift, self.goniometer_radius)
+                    ref_profile = scale * phase['lin_comb'](displaced_x, mu, sigma)
 
-        # Data for quantitative analysis
-        self.fit_results["s"] = ang2s(
-            x, self.mix_pattern.wavelength
-        )
-        self.fit_results["scale_factor"] = [popt[0], popt[1]]
-        self.fit_results["scale_factor_error"] = [
-            sigma_list[0],
-            sigma_list[1],
-        ]
-        self.fit_results["density"] = [
-            self.exp_ref_prof_1.density,
-            self.exp_ref_prof_2.density,
-        ]
-        self.fit_results["chem_formula"] = [
-            self.exp_ref_prof_1.chem_formula,
-            self.exp_ref_prof_2.chem_formula,
-        ]
+                    # Additionally save log-normal distribution parameters (if needed for viewing)
+                    phase['fit_mu'] = mu
+                    phase['fit_sigma'] = sigma
+
+                self.fit_results["reference_profiles"].append(ref_profile)
+                self.fit_results["corrected_reference_profiles"].append(ref_profile / p_contribution)
+                self.fit_results["scale_factor"].append(scale)
+                self.fit_results["scale_factor_error"].append(scale_errors[i])
+
+    def get_results(self):
+            return self.fit_results
 
     def view(self):
         """
-        Plot experimental and calculated diffraction patterns.
+        Universal visualization of fitting results.
+        Dynamically adapts to any number of experimental and calculated phases.
         """
-        plt.plot(
-            self.fit_results["x"],
-            self.fit_results["y"],
-            "+",
-            color="tab:blue",
-            label=r"$I_{\mathrm{exp}}$",
-        )
-        plt.plot(
-            self.fit_results["x"],
-            self.fit_results["y_calc"],
-            color="tab:red",
-            label=r"$I_{\mathrm{calc}}$",
-        )
+        # 1. Count the calculated phases (distribution plots are needed for them)
+        calc_phases = [(i, phase) for i, phase in enumerate(self.phases) if phase['type'] == 'calculated']
+        n_calc = len(calc_phases)
 
-        plt.fill_between(
-            self.fit_results["x"],
-            self.fit_results["reference_profiles"][0],
-            alpha=0.5,
-            label="Reference 1",
-        )
-        plt.fill_between(
-            self.fit_results["x"],
-            self.fit_results["reference_profiles"][1],
-            alpha=0.5,
-            label="Reference 2",
-        )
+        # 2. Set up the canvas. The height depends on whether particle distribution plots are present
+        fig_height = 6 if n_calc == 0 else 9
+        fig = plt.figure(figsize=(8, fig_height), layout="constrained")
 
-        plt.legend()
-        plt.xlabel(r"$2\theta$, deg")
-        plt.ylabel("Intensity, a.u.")
-        plt.minorticks_on()
-        plt.ticklabel_format(
-            axis="y", style="sci", scilimits=(-1, 1)
+        # Создаем сетку: если есть DSE фазы, будет 3 строки, если нет — 2
+        if n_calc > 0:
+            gs = GridSpec(3, n_calc, figure=fig, height_ratios=[3, 1, 2])
+        else:
+            gs = GridSpec(2, 1, figure=fig, height_ratios=[3, 1])
+
+        # Color palette for any number of phases (starting from the second color to avoid blue/red)
+        colors = plt.cm.tab10.colors
+
+
+        # TOP PLOT: Main diffraction pattern (spans the entire first row)
+        ax_main = fig.add_subplot(gs[0, :])
+
+        # Experimental data and calculated pattern
+        ax_main.plot(self.fit_results["x"], self.fit_results["y"], 'o', color='tab:blue', ms=3,
+                     label=r'$I_{\mathrm{exp}}$')
+        ax_main.plot(self.fit_results["x"], self.fit_results["y_calc"], color='tab:red', label=r'$I_{\mathrm{calc}}$')
+
+        # Background line
+        ax_main.plot(self.fit_results["x"], self.fit_results["y_bkg"], '--', color='gray', label='Background')
+
+        # Fill for each phase
+        for i, phase in enumerate(self.phases):
+            c_idx = (i + 2) % 10  # Сдвиг по палитре
+            name = phase.get("name", f"Phase {i + 1}")
+
+            ax_main.fill_between(
+                self.fit_results["x"],
+                self.fit_results["reference_profiles"][i],
+                0,
+                alpha=0.25,
+                color=colors[c_idx],
+                label=name
+            )
+
+        ax_main.set_title(f"Best fit: Rwp = {self.fit_results['rwp_value_bg']:.2f}% (background subtracted)")
+        ax_main.legend(ncol=max(1, len(self.phases) // 2 + 1))  # Dynamic number of columns in the legend
+        ax_main.set_ylabel("Intensity, a.u.")
+        ax_main.minorticks_on()
+        ax_main.set_xlim(np.min(self.fit_results["x"]), np.max(self.fit_results["x"]))
+
+
+        # MIDDLE PLOT: Difference curve (spans the entire second row)
+
+        ax_diff = fig.add_subplot(gs[1, :], sharex=ax_main)
+        ax_diff.plot(
+            self.fit_results["x"],
+            self.fit_results["y"] - self.fit_results["y_calc"],
+            color="tab:grey"
         )
-        plt.xlim(
-            np.min(self.fit_results["x"]),
-            np.max(self.fit_results["x"]),
-        )
+        ax_diff.axhline(y=0, color="black", alpha=0.5)
+        ax_diff.set_xlabel(r"$2\theta$, deg")
+        ax_diff.set_ylabel(r"$I_{\mathrm{exp}} - I_{\mathrm{calc}}$")
+        ax_diff.minorticks_on()
+
+
+        # BOTTOM ROW: Particle size distributions (one column for each calculated phase)
+
+        if n_calc > 0:
+            sizes_smooth = np.linspace(1, 1000, 2000)  # Dense grid for a smooth curve
+
+            for plot_idx, (phase_idx, phase) in enumerate(calc_phases):
+                ax_size = fig.add_subplot(gs[2, plot_idx])
+                c_idx = (phase_idx + 2) % 10
+
+                # Extract the fitted parameters
+                mu = phase.get('fit_mu', 0)
+                sigma = phase.get('fit_sigma', 1)
+                avg_d = average(mu, sigma)
+
+                # If the original size array was provided in the dictionary (for the bar chart)
+                if 'sizes' in phase:
+                    sizes_arr = phase['sizes']
+                    # Calculate the bin width for the bars
+                    delta = sizes_arr[1] - sizes_arr[0] if len(sizes_arr) > 1 else 10
+
+                    ax_size.bar(
+                        sizes_arr,
+                        lognormal_distribution(sizes_arr, mu, sigma),
+                        alpha=0.25,
+                        width=delta * 0.9,
+                        color=colors[c_idx]
+                    )
+
+                    ax_size.set_xlim(min(sizes_arr) - delta / 2, max(sizes_arr) + delta / 2)
+
+                # Smooth distribution curve
+                ax_size.plot(
+                    sizes_smooth,
+                    lognormal_distribution(sizes_smooth, mu, sigma),
+                    color=colors[c_idx]
+                )
+
+                name = phase.get("name", f"Phase {phase_idx + 1}")
+                ax_size.set_title(f"{name}\n<d> = {avg_d:.0f} Å")
+                ax_size.set_xlabel("Size, Å")
+                ax_size.set_ylabel("Probability")
+                ax_size.ticklabel_format(axis="y", style="sci", scilimits=(-1, 1))
+                ax_size.minorticks_on()
 
         plt.show()
 
-    def get_results(self):
+    def save_fit_to_excel(self, filename="fit_results.xlsx"):
         """
-        Return fitting results as a dictionary.
+        Saves the fitting results (spectra and phase contributions) to an Excel spreadsheet.
         """
-        return self.fit_results
+        if self.fit_results["y_calc"] is None or len(self.fit_results["y_calc"]) == 0:
+            print("Error: You must run the fitting first (the .fit() method)")
+            return
 
-
-class CalcProfileOptimizer:
-    """
-    Optimization of a calculated diffraction pattern of a mixture
-    using linear combinations of size-distributed phase profiles.
-    """
-
-    def __init__(
-        self,
-        mix_pattern,
-        lin_comb_1,
-        sizes_1,
-        pars_1,
-        lin_comb_2,
-        sizes_2,
-        pars_2,
-        shift=None,
-        goniometer_radius=225,
-    ):
-        super().__init__()
-        self.mix_pattern = mix_pattern
-
-        # Phase 1
-        self.lin_comb_1 = lin_comb_1
-        self.sizes_1 = sizes_1
-        self.pars_1 = pars_1
-
-        # Phase 2
-        self.lin_comb_2 = lin_comb_2
-        self.sizes_2 = sizes_2
-        self.pars_2 = pars_2
-
-        self.shift = shift
-        self.goniometer_radius = goniometer_radius
-
-        self.fit_results = {
-            "x": [],
-            "y": [],
-            "y_calc": [],
-            "y_bkg": [],
-            "chem_formula": [{}, {}],
-            "s": [],
-            "reference_profiles": [[], []],
-            "density": [None, None],
-            "mu": [None, None],
-            "sigma": [None, None],
-            "average": [None, None],
-            "scale_factor": [None, None],
-            "scale_factor_error": [None, None],
-            "rp_value": None,
-            "rwp_value": None,
-            "rp_value_bg": None,
-            "rwp_value_bg": None,
+        # Main columns
+        data = {
+            "2Theta": self.fit_results["x"],
+            "I_exp": self.fit_results["y"],
+            "I_calc": self.fit_results["y_calc"],
+            "Background": self.fit_results["y_bkg"],
+            "Difference": self.fit_results["y"] - self.fit_results["y_calc"]
         }
 
-    def fit(self, p0=None):
-        """
-        Fit the experimental diffraction pattern using two calculated
-        size-distributed phase profiles.
-        """
+        # Add individual contributions from each phase
+        for i, (phase, ref_prof) in enumerate(zip(self.phases, self.fit_results["reference_profiles"])):
+            name = phase.get("name", f"Phase_{i + 1}")
+            data[f"I_{name}"] = ref_prof
 
-        # Cut experimental data to the selected angular range
-        x, y = cut_data(
-            self.mix_pattern.x,
-            self.mix_pattern.y,
-            self.mix_pattern.down_limit,
-            self.mix_pattern.up_limit,
-        )
-
-
-        # Model function to be refined
-        def model_curve(
-            x: np.ndarray,
-            zero_shift: float,
-            scale_factor_1: float,
-            mu_1: float,
-            sigma_1: float,
-            scale_factor_2: float,
-            mu_2: float,
-            sigma_2: float,
-            a0: float,
-            a1: float,
-            a2: float,
-            a3: float,
-            a4: float,
-            a5: float,
-        ) -> np.ndarray:
-
-            background_params = [a0, a1, a2, a3, a4, a5]
-
-            return (
-                scale_factor_1
-                * self.lin_comb_1(
-                    displacement(
-                        theta_shift(x, 1),
-                        zero_shift,
-                        self.goniometer_radius,
-                    ),
-                    mu_1,
-                    sigma_1,
-                )
-                + scale_factor_2
-                * self.lin_comb_2(
-                    displacement(
-                        theta_shift(x, 1.00039),
-                        zero_shift,
-                        self.goniometer_radius,
-                    ),
-                    mu_2,
-                    sigma_2,
-                )
-                + pol5(x, *background_params)
-            )
-
-        # Curve fitting bounds
-        upper_bounds = [
-            10,
-            np.inf, 5.0, 1.0,
-            np.inf, 5.0, 1.0,
-            np.inf, np.inf, np.inf, np.inf, np.inf, np.inf,
-        ]
-
-        lower_bounds = [
-            -10,
-            0.0, 4.0, 0.1,
-            0.0, 4.0, 0.1,
-            -np.inf, -np.inf, -np.inf, -np.inf, -np.inf, -np.inf,
-        ]
-
-        # Initial parameters
-        p0 = [
-            0.0,
-            1e5, 4.0, 0.5,
-            1e5, 4.0, 0.5,
-            0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-        ]
-
-        popt, pcov = curve_fit(
-            model_curve,
-            x,
-            y,
-            p0=p0,
-            bounds=(lower_bounds, upper_bounds),
-        )
-
-        # -----------------------------------------------------------------------------
-        # Additional refinement using only background parameters and scale factors
-        # to estimate uncertainties of the scale factors
-        # -----------------------------------------------------------------------------
-
-        def model_curve_2(
-                x: np.ndarray,
-                scale_factor_1: float,
-                scale_factor_2: float,
-                a0: float,
-                a1: float,
-                a2: float,
-                a3: float,
-                a4: float,
-                a5: float,
-        ) -> np.ndarray:
-            """
-            Reduced model function used for uncertainty estimation of scale factors.
-            Only background parameters and scale factors are refined, while all other
-            parameters are fixed to the values obtained from the full refinement.
-            """
-            background_params = [a0, a1, a2, a3, a4, a5]
-
-            return model_curve(
-                x,
-                popt[0],
-                scale_factor_1,
-                popt[2],
-                popt[3],
-                scale_factor_2,
-                popt[5],
-                popt[6],
-                *background_params,
-            )
-
-        # Initial parameters for the reduced refinement
-        p0_2 = [
-            popt[1],
-            popt[4],
-            *popt[7:],
-        ]
-
-        # Reduced curve fitting
-        popt_2, pcov_2 = curve_fit(
-            model_curve_2,
-            x,
-            y,
-            p0=p0_2,
-        )
-
-        # Parameter uncertainties
-        variances = np.diagonal(pcov_2)
-        sigma_list = [np.sqrt(v) * 3 for v in variances] # 99% confident interval
-
-
-        # Calculated intensities
-        y_calc = model_curve(x, *popt)
-        y_bkg = pol5(x, *popt[7:])
-
-        # Reliability factors
-        rp_value = rp(y_calc, y) * 100.0
-        rwp_value = rwp(y_calc, y) * 100.0
-
-        rp_value_bg = rp(y_calc - y_bkg, y - y_bkg) * 100.0
-        rwp_value_bg = rwp(y_calc - y_bkg, y - y_bkg) * 100.0
-
-        print(
-            f"Reliability factors: "
-            f"Rp = {rp_value:.2f} %, Rwp = {rwp_value:.2f} %"
-        )
-        print(
-            f"Reliability factors (background subtracted): "
-            f"Rp = {rp_value_bg:.2f} %, Rwp = {rwp_value_bg:.2f} %"
-        )
-
-        # Extract refined parameters
-        scale_factor_1, mu_1, sigma_1 = popt[1:4]
-        scale_factor_2, mu_2, sigma_2 = popt[4:7]
-
-        # Reference profiles for quantitative analysis
-        lp_contribution = lp(x)
-
-        reference_profile_1 = (
-            scale_factor_1 * self.lin_comb_1(x, mu_1, sigma_1)
-        )
-        reference_profile_2 = (
-            scale_factor_2 * self.lin_comb_2(x, mu_2, sigma_2)
-        )
-
-        corrected_reference_profile_1 = (
-            reference_profile_1 / lp_contribution
-        )
-        corrected_reference_profile_2 = (
-            reference_profile_2 / lp_contribution
-        )
-
-        # Store results
-        self.fit_results["x"] = x
-        self.fit_results["y"] = y
-        self.fit_results["y_calc"] = y_calc
-        self.fit_results["y_bkg"] = y_bkg
-        self.fit_results["reference_profiles"] = [
-            reference_profile_1,
-            reference_profile_2,
-        ]
-        self.fit_results["mu"] = [mu_1, mu_2]
-        self.fit_results["sigma"] = [sigma_1, sigma_2]
-        self.fit_results["average"] = [
-            average(mu_1, sigma_1),
-            average(mu_2, sigma_2),
-        ]
-        self.fit_results["rp_value"] = rp_value
-        self.fit_results["rwp_value"] = rwp_value
-        self.fit_results["rp_value_bg"] = rp_value_bg
-        self.fit_results["rwp_value_bg"] = rwp_value_bg
-        self.fit_results["pcov"] = pcov_2
-
-        # Quantitative analysis data
-        self.fit_results["s"] = ang2s(
-            x, self.mix_pattern.wavelength
-        )
-        self.fit_results["scale_factor"] = [
-            popt[1],
-            popt[4],
-        ]
-        self.fit_results["scale_factor_error"] = [
-            sigma_list[0],
-            sigma_list[1],
-        ]
-        self.fit_results["corrected_reference_profiles"] = [
-            corrected_reference_profile_1,
-            corrected_reference_profile_2,
-        ]
-        self.fit_results["density"] = [
-            self.pars_1["density"],
-            self.pars_2["density"],
-        ]
-        self.fit_results["chem_formula"] = [
-            self.pars_1["chem_formula"],
-            self.pars_2["chem_formula"],
-        ]
-
-    def view(self):
-        """
-        Visualize fitting results and particle size distributions.
-        """
-        plt.style.use("default")
-
-        fig = plt.figure(figsize=(6, 6), layout="constrained")
-
-        figure_grid = [
-            ["XRD", "XRD"],
-            ["XRD", "XRD"],
-            ["XRD", "XRD"],
-            ["XRD", "XRD"],
-            ["DIFF", "DIFF"],
-            ["SIZE1", "SIZE2"],
-            ["SIZE1", "SIZE2"],
-            ["SIZE1", "SIZE2"],
-        ]
-
-        axs = fig.subplot_mosaic(figure_grid)
-
-        colors = ["tab:blue", "tab:orange"]
-
-        # Main diffraction pattern
-        ax1 = axs["XRD"]
-        ax1.plot(
-            self.fit_results["x"],
-            self.fit_results["y"],
-            "+",
-            color="tab:blue",
-            label=r"$I_{\mathrm{exp}}$",
-        )
-        ax1.plot(
-            self.fit_results["x"],
-            self.fit_results["y_calc"],
-            color="tab:red",
-            label=r"$I_{\mathrm{calc}}$",
-        )
-
-        ax1.fill_between(
-            self.fit_results["x"],
-            self.fit_results["reference_profiles"][0],
-            0,
-            alpha=0.25,
-            color=colors[0],
-            label=self.pars_1["name"],
-        )
-        ax1.fill_between(
-            self.fit_results["x"],
-            self.fit_results["reference_profiles"][1],
-            0,
-            alpha=0.25,
-            color=colors[1],
-            label=self.pars_2["name"],
-        )
-
-        ax1.set_title(
-            f"Best fit: Rp = {self.fit_results['rp_value_bg']:.2f}%"
-        )
-        ax1.legend(ncol=2)
-        ax1.set_xlabel(r"$2\theta$, deg")
-        ax1.set_ylabel("Intensity, a.u.")
-        ax1.minorticks_on()
-        ax1.set_xlim(
-            np.min(self.fit_results["x"]),
-            np.max(self.fit_results["x"]),
-        )
-
-        # Difference curve
-        ax2 = axs["DIFF"]
-        ax2.sharex(ax1)
-        ax2.plot(
-            self.fit_results["x"],
-            self.fit_results["y"]
-            - self.fit_results["y_calc"],
-            color="tab:grey",
-        )
-        ax2.axhline(y=0, color="black", alpha=0.5)
-        ax2.set_xlabel(r"$2\theta$, deg")
-        ax2.set_ylabel(r"$I_{\mathrm{exp}} - I_{\mathrm{calc}}$")
-        ax2.minorticks_on()
-
-        # Particle size distributions
-        sizes = np.linspace(1, 1e3, 10000)
-
-        # Phase 1
-        ax3 = axs["SIZE1"]
-        delta_1 = self.sizes_1[1] - self.sizes_1[0]
-        ax3.bar(
-            self.sizes_1,
-            lognormal_distribution(
-                self.sizes_1,
-                self.fit_results["mu"][0],
-                self.fit_results["sigma"][0],
-            ),
-            alpha=0.2,
-            width=delta_1 * 0.9,
-            color=colors[0],
-        )
-        ax3.plot(
-            sizes,
-            lognormal_distribution(
-                sizes,
-                self.fit_results["mu"][0],
-                self.fit_results["sigma"][0],
-            ),
-            color=colors[0],
-        )
-        ax3.set_title(
-            f"{self.pars_1['name']}, "
-            f"<d> = {self.fit_results['average'][0]:.0f} Å"
-        )
-        ax3.set_xlabel("Size, Å")
-        ax3.set_ylabel("Probability")
-        ax3.set_xlim(min(self.sizes_1) - delta_1 / 2, max(self.sizes_1) + delta_1 / 2)
-        ax3.ticklabel_format(
-            axis="y", style="sci", scilimits=(-1, 1)
-        )
-        ax3.minorticks_on()
-
-        # Phase 2
-        ax4 = axs["SIZE2"]
-        delta_2 = self.sizes_2[1] - self.sizes_2[0]
-        ax4.bar(
-            self.sizes_2,
-            lognormal_distribution(
-                self.sizes_2,
-                self.fit_results["mu"][1],
-                self.fit_results["sigma"][1],
-            ),
-            alpha=0.2,
-            width=delta_2 * 0.9,
-            color=colors[1],
-        )
-        ax4.plot(
-            sizes,
-            lognormal_distribution(
-                sizes,
-                self.fit_results["mu"][1],
-                self.fit_results["sigma"][1],
-            ),
-            color=colors[1],
-        )
-        ax4.set_title(
-            f"{self.pars_2['name']}, "
-            f"<d> = {self.fit_results['average'][1]:.0f} Å"
-        )
-        ax4.set_xlabel("Size, Å")
-        ax4.set_ylabel("Probability")
-        ax4.set_xlim(min(self.sizes_2) - delta_2 / 2, max(self.sizes_2) + delta_2 / 2)
-        ax4.ticklabel_format(
-            axis="y", style="sci", scilimits=(-1, 1)
-        )
-        ax4.minorticks_on()
-
-        plt.show()
-
-
-    def get_results(self):
-        """
-        Return fitting results as a dictionary.
-        """
-        return self.fit_results
-
+        # Create a DataFrame and save it
+        df = pd.DataFrame(data)
+        df.to_excel(filename, index=False)
+        print(f"Fitting results successfully saved to {filename}")
 
 
 class WeightFractionCalculator:
-    """
-    Calculation of phase weight fractions using scale factors obtained
-    from diffraction profile fitting.
-    """
+    """Calculate mass fractions for any number of phases."""
 
     def __init__(self, config_dict, compton_scattering=True):
-        super().__init__()
-        self.phase_amount = 2
         self.config_dict = config_dict
-        self.qpa_results = {}
+        self.phase_amount = len(self.config_dict["chem_formula"])
         self.compton_scattering = compton_scattering
 
     def calc_mass_frac(self):
-        """
-        Calculate weight fractions of phases and their uncertainties.
-        """
-
         cm_list = []
         sum_wl_list = []
 
-        # Calculation of normalization constants
         for i in range(self.phase_amount):
-
-            # Extract s-vector and corrected reference profile
             s = self.config_dict["s"]
             intensity_s = self.config_dict["corrected_reference_profiles"][i]
 
-            # Compositional unit (CM) calculation
             if self.compton_scattering:
-                cm = cm_calc(
-                    s,
-                    intensity_s,
-                    self.config_dict["chem_formula"][i],
-                )
+                cm = cm_calc(s, intensity_s, self.config_dict["chem_formula"][i])
             else:
-                cm = cm_calc_inc(
-                    s,
-                    intensity_s,
-                    self.config_dict["chem_formula"][i],
-                )
+                cm = cm_calc_inc(s, intensity_s, self.config_dict["chem_formula"][i])
 
             cm_list.append(cm)
+            sum_wl_list.append(calc_sum_wl(self.config_dict["chem_formula"][i]))
 
-            # Calculation of weighted atomic mass sum
-            sum_wl = calc_sum_wl(self.config_dict["chem_formula"][i])
-            sum_wl_list.append(sum_wl)
+        denominator = [cm_list[i] * sum_wl_list[i] for i in range(self.phase_amount)]
+        weight_list = [cm_list[i] * sum_wl_list[i] / sum(denominator) for i in range(self.phase_amount)]
 
-        # Weight fraction calculation
-        weight_list = []
-        denominator = [
-            cm_list[i] * sum_wl_list[i]
-            for i in range(len(cm_list))
+        cm_error_list = [
+            self.config_dict["scale_factor_error"][i] * cm_list[i] / self.config_dict["scale_factor"][i]
+            for i in range(self.phase_amount)
         ]
 
-        for i in range(self.phase_amount):
-            weight = (
-                cm_list[i] * sum_wl_list[i] / sum(denominator)
-            )
-            weight_list.append(float(weight))
+        weight_error_list = [
+            error_calc(i, sum_wl_list, cm_list, cm_error_list)
+            for i in range(self.phase_amount)
+        ]
 
-        # Error propagation for weight fractions
-        cm_error_list = []
+        self.fractions_results = []
         for i in range(self.phase_amount):
-            cm_error = (
-                self.config_dict["scale_factor_error"][i]
-                * cm_list[i]
-                / self.config_dict["scale_factor"][i]
-            )
-            cm_error_list.append(cm_error)
+            formatted_res = format_with_error(weight_list[i], weight_error_list[i])
+            self.fractions_results.append({
+                "weight": weight_list[i],
+                "error": weight_error_list[i],
+                "formatted": formatted_res
+            })
+            print(f"Phase {i + 1}: {formatted_res}")
 
-        weight_error_list = []
-        for i in range(self.phase_amount):
-            error = error_calc(
-                i,
-                sum_wl_list,
-                cm_list,
-                cm_error_list,
-            )
-            weight_error_list.append(error)
+    def get_results(self):
+        return self.fractions_results
 
-        # Output results
-        for i in range(self.phase_amount):
-            print(
-                f"Weight fraction of phase {i + 1}: "
-                f"{format_with_error(weight_list[i], weight_error_list[i])}"
-            )
+    def save_quant_to_excel(self, phase_names=None, filename="quant_results.xlsx"):
+        """
+        Saves quantitative XRD results and fitting metrics to an Excel file.
+        """
+        if not hasattr(self, 'fractions_results'):
+            print("Error: You must calculate the fractions first (the .calc_mass_frac() method)")
+            return
+
+        if phase_names is None:
+            phase_names = [f"Phase_{i + 1}" for i in range(self.phase_amount)]
+
+        # 1. Prepare mass fraction data
+        quant_data = []
+        for i, res in enumerate(self.fractions_results):
+            name = phase_names[i] if i < len(phase_names) else f"Phase_{i + 1}"
+            quant_data.append({
+                "Phase": name,
+                "Weight_Fraction (Absolute)": res["weight"],
+                "Error": res["error"],
+                "Formatted_Result": res["formatted"],
+                "Scale_Factor": self.config_dict["scale_factor"][i],
+                "Scale_Factor_Error": self.config_dict["scale_factor_error"][i]
+            })
+
+        df_quant = pd.DataFrame(quant_data)
+
+        # 2. Prepare fitting metric data
+        metrics_data = {
+            "Metric": ["Rp (%)", "Rwp (%)", "Rp_bg_subtracted (%)", "Rwp_bg_subtracted (%)"],
+            "Value": [
+                self.config_dict.get("rp_value"),
+                self.config_dict.get("rwp_value"),
+                self.config_dict.get("rp_value_bg"),
+                self.config_dict.get("rwp_value_bg")
+            ]
+        }
+        df_metrics = pd.DataFrame(metrics_data)
+
+        # Save to separate sheets in a single Excel file
+        with pd.ExcelWriter(filename) as writer:
+            df_quant.to_excel(writer, sheet_name="Mass_Fractions", index=False)
+            df_metrics.to_excel(writer, sheet_name="Fit_Metrics", index=False)
+
+        print(f"Quantitative analysis results saved to {filename}")
+
+
 

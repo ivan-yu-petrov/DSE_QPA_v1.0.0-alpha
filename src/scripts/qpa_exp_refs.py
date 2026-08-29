@@ -1,96 +1,65 @@
 from pathlib import Path
 
+import numpy as np
 from src.core.diffraction_pattern_tools import load_pattern
-from src.core.quantitative_phase_analysis import (
-    ExpProfileOptimizer,
-    WeightFractionCalculator,
-)
+from src.core.particle_distribution import create_linear_combination
+from src.core.quantitative_phase_analysis import WeightFractionCalculator, ProfileOptimizer
 
-# -----------------------------------------------------------------------------
 # Project paths
-# -----------------------------------------------------------------------------
-
 current_dir = Path(__file__).parent
 project_root = current_dir.parent.parent
 
-# -----------------------------------------------------------------------------
+
 # 1. Load experimental diffraction pattern of the mixture
-# -----------------------------------------------------------------------------
+xrd_pattern_path = (project_root/ "data/raw/experimental_patterns/xrd_pattern_B50G50.txt")
+sample_params = {"down_limit": 20, "up_limit": 80,  "wavelength": 1.54178}
+sample_pattern = load_pattern(xrd_pattern_path, **sample_params,)
 
-xrd_pattern_path = (
-    project_root
-    / "data/raw/experimental_patterns/xrd_pattern_B50G50.txt"
-)
 
-b50g50_params = {
-    "down_limit": 22,
-    "up_limit": 80,
-}
-
-b50g50_pattern = load_pattern(
-    xrd_pattern_path,
-    **b50g50_params,
-)
-
-# -----------------------------------------------------------------------------
-# 2. Load experimental reference diffraction profiles
-# -----------------------------------------------------------------------------
+# 2. Construct linear combinations of diffraction patterns
 
 # Boehmite (AlOOH)
-boehmite_path = (
-    project_root
-    / "data/raw/experimental_patterns/exp_ref_profile_boehmite.txt"
-)
+alooh_path = (project_root/ "data/raw/experimental_patterns/exp_ref_profile_boehmite.txt")
+alooh_profile_params = {"wavelength": 1.54178}
+alooh_ref_profile = load_pattern(alooh_path, **alooh_profile_params,)
+alooh = {
+        "name": "AlOOH",
+        "type": "experimental",
+        "profile": alooh_ref_profile, # Объект PowderPattern
+        "chem_formula": {"Al": 1, "O": 2, "H": 1},
+        "density": 3.01,
+        "p0": [1, 1.0], # Initial params: [scale, alpha]
+        "bounds": ([0, 0.9999], [np.inf, 1.0001])
+        }
 
-boehmite_params = {
-    "chem_formula": {"Al": 1, "O": 2, "H": 1},
-    "density": 3.01,
-}
-
-boehmite_ref_profile = load_pattern(
-    boehmite_path,
-    **boehmite_params,
-)
 
 # Gamma-alumina (γ-Al2O3)
-gamma_al2o3_path = (
-    project_root
-    / "data/raw/experimental_patterns/exp_ref_profile_gammaAl2O3.txt"
-)
+gamma_path = (project_root/ "data/raw/experimental_patterns/exp_ref_profile_gammaAl2O3.txt")
+gamma_profile_params = {"wavelength": 1.54178}
+gamma_ref_profile = load_pattern(gamma_path, **gamma_profile_params,)
+gamma = {
+        "name": "γ-Al2O3",
+        "type": "experimental",
+        "profile": gamma_ref_profile,
+        "chem_formula": {"Al": 2, "O": 3},
+        "density": 3.2,
+        "p0": [1, 1.0], # Initial params: [scale, alpha]
+        "bounds": ([0, 0.9999], [np.inf, 1.0001])
+        }
 
-gamma_al2o3_params = {
-    "chem_formula": {"Al": 2, "O": 3},
-    "density": 3.20,
-}
 
-gamma_al2o3_ref_profile = load_pattern(
-    gamma_al2o3_path,
-    **gamma_al2o3_params,
-)
+# 3. Optimization
+phases = [alooh, gamma]
+optimizer = ProfileOptimizer(sample_pattern,
+                             phases,
+                             bkg_degree=7)
+optimizer.fit()
+optimizer.save_fit_to_excel(project_root/"data/outputs/test-sample-fit.xlsx")
+optimizer.view()
 
-# -----------------------------------------------------------------------------
-# 3. Initialize optimizer
-# -----------------------------------------------------------------------------
 
-b50g50_fit = ExpProfileOptimizer(
-    mix_pattern=b50g50_pattern,
-    exp_ref_prof_1=boehmite_ref_profile,
-    exp_ref_prof_2=gamma_al2o3_ref_profile,
-)
-
-# -----------------------------------------------------------------------------
-# 4. Perform fitting and visualize results
-# -----------------------------------------------------------------------------
-
-b50g50_fit.fit()
-b50g50_fit.view()
-
-# -----------------------------------------------------------------------------
-# 5. Calculate phase weight fractions
-# -----------------------------------------------------------------------------
-
-b50g50_qpa = WeightFractionCalculator(
-    b50g50_fit.get_results()
-)
-
-b50g50_qpa.calc_mass_frac()
+# 4. Weight fraction calculation
+results = optimizer.get_results()
+qpa = WeightFractionCalculator(results)
+qpa.calc_mass_frac()
+qpa.save_quant_to_excel(filename=project_root/"data/outputs/test-sample-qpa.xlsx")
