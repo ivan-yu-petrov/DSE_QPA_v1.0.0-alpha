@@ -1,4 +1,7 @@
-/venv/
+/dse_qpa/venv/
+/.vscode/
 /.idea/
 /src/scripts/others/
 __pycache__/*.py[cod]
+*.egg-info/
+

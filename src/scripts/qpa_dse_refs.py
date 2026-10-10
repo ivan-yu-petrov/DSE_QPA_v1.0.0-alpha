@@ -1,9 +1,9 @@
 from pathlib import Path
 
 import numpy as np
-from src.core.diffraction_pattern_tools import load_pattern
-from src.core.particle_distribution import create_linear_combination
-from src.core.quantitative_phase_analysis import WeightFractionCalculator, ProfileOptimizer
+from src.dse_qpa.diffraction_pattern_tools import load_pattern
+from src.dse_qpa.particle_distribution import create_linear_combination
+from src.dse_qpa.quantitative_phase_analysis import WeightFractionCalculator, ProfileOptimizer
 
 # Project paths
 current_dir = Path(__file__).parent

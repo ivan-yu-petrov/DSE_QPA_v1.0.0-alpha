@@ -2,7 +2,7 @@ import os
 import numpy as np
 from scipy.interpolate import CubicSpline
 
-from src.core.diffraction_pattern_tools import (
+from .diffraction_pattern_tools import (
     load_data,
     cut_data)
 
@@ -82,7 +82,7 @@ def create_linear_combination(
         )
 
         # Normalize diffraction pattern by its integral
-        local_y /= np.trapz(local_y, local_x)
+        local_y /= np.trapezoid(local_y, local_x)
 
         angles_list.append(local_x)
         intensities_list.append(local_y)

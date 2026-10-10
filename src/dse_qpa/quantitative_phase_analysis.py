@@ -6,8 +6,8 @@ from matplotlib.gridspec import GridSpec
 import pandas as pd
 from numpy.polynomial.chebyshev import chebval
 
-from src.core.diffraction_pattern_tools import  cut_data, lp, p, pol5, displacement, rp, rwp, xmac_mix, ang2s
-from src.core.particle_distribution import lognormal_distribution, average
+from .diffraction_pattern_tools import  cut_data, lp, p, pol5, displacement, rp, rwp, xmac_mix, ang2s
+from .particle_distribution import lognormal_distribution, average
 from pathlib import Path
 from scipy.interpolate import interp1d
 import math
@@ -151,8 +151,8 @@ def cm_calc(s, intensity, chem_formula):
     """
     gas_curve = f2s2(s, chem_formula)
 
-    integral_gas = np.trapz(gas_curve, s)
-    integral_exp = np.trapz(intensity * s ** 2, s)
+    integral_gas = np.trapezoid(gas_curve, s)
+    integral_exp = np.trapezoid(intensity * s ** 2, s)
 
     return integral_exp / integral_gas
 
@@ -373,6 +373,10 @@ def theta_shift(deg, alpha):
 # Classes required for fitting and mass fraction calculation
 # -----------------------------------------------------------------------------
 
+# 'experimental' -- PowderPattern, 'rietveld' -- RietveldProfile,
+# 'calculated' -- DSE linear combination
+PROFILE_TYPES = ('experimental', 'rietveld')
+PHASE_TYPES = PROFILE_TYPES + ('calculated',)
 
 class ProfileOptimizer:
 
@@ -414,10 +418,14 @@ class ProfileOptimizer:
         # Normalize the X-axis for Chebyshev polynomials (from -1 to 1)
         self.x_min, self.x_max = np.min(self.x), np.max(self.x)
 
+        for phase in self.phases:
+            if phase['type'] not in PHASE_TYPES:
+                raise ValueError(f"Unknown phase type '{phase['type']}'. Use one of {PHASE_TYPES}")
+        
         # Precompute splines for experimental reference patterns
         for phase in self.phases:
             # Iterate over all phases and select the experimental ones
-            if phase['type'] == 'experimental':
+            if phase['type'] in PROFILE_TYPES:
                 prof = phase['profile']
                 # Add the spline to the phase dictionar
                 phase['spline'] = interp1d(
@@ -467,14 +475,14 @@ class ProfileOptimizer:
         for phase in self.phases:
             # if experimental: scale factor, alpha
             # if DSE: scale factor, alpha, mu, sigma
-            n_params = 2 if phase['type'] == 'experimental' else 4
+            n_params = 2 if phase['type'] in PROFILE_TYPES else 4
             self.param_indices.append((idx, idx + n_params))
 
             # Copy the initial parameters provided by the user
             phase_p0 = list(phase['p0'])
 
             # Automatic scale factor estimation
-            if phase['type'] == 'experimental':
+            if phase['type'] in PROFILE_TYPES:
                 alpha_init = phase_p0[1]
                 dummy_x = theta_shift(self.x, alpha_init)
                 phase_max_intensity = np.max(phase['spline'](dummy_x))
@@ -516,7 +524,7 @@ class ProfileOptimizer:
                 start, end = self.param_indices[i]
                 phase_params = params[start:end]
 
-                if phase['type'] == 'experimental':
+                if phase['type'] in PROFILE_TYPES:
                     scale, alpha = phase_params
                     shifted_x = theta_shift(x, alpha)
                     displaced_x = displacement(shifted_x, zero_shift, self.goniometer_radius)
@@ -586,7 +594,7 @@ class ProfileOptimizer:
                 start, end = self.param_indices[i]
                 phase_params = popt[start:end]
 
-                if phase['type'] == 'experimental':
+                if phase['type'] in PROFILE_TYPES:
                     scale, alpha = phase_params
                     shifted_x = theta_shift(self.x, alpha)
                     displaced_x = displacement(shifted_x, zero_shift, self.goniometer_radius)

@@ -1,7 +1,7 @@
 from pathlib import Path
 
-from src.core.diffraction_pattern_tools import load_pattern
-from src.core.quantitative_phase_analysis import (
+from src.dse_qpa.diffraction_pattern_tools import load_pattern
+from src.dse_qpa.quantitative_phase_analysis import (
     ExpProfileOptimizer,
     WeightFractionCalculator,
 )
